@@ -3,52 +3,95 @@ import argparse
 import hashlib
 import subprocess
 import os
-import re
 import time
 import json
 import fnmatch
+import threading
+import queue
 from datetime import datetime
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler, FileSystemEvent
 
 
-class FileMonitorHandler(FileSystemEventHandler):
-    def __init__(self, monitor_dir, exclude_patterns, hash_algorithm, alert_script):
+class AsyncFileMonitorHandler(FileSystemEventHandler):
+    def __init__(self, monitor_dir, exclude_patterns, exclude_mode, hash_algorithm, 
+                 alert_script, alert_retries, include_symlinks):
         self.monitor_dir = os.path.abspath(monitor_dir)
         self.exclude_patterns = exclude_patterns
+        self.exclude_mode = exclude_mode
         self.hash_algorithm = hash_algorithm
         self.alert_script = alert_script
+        self.alert_retries = alert_retries
+        self.include_symlinks = include_symlinks
+        
         self.file_hashes = {}
-        self.event_buffer = {}
+        self.file_hashes_lock = threading.Lock()
+        
+        self.event_queue = queue.Queue()
+        self.worker_thread = None
+        self.running = False
+        
         self._init_file_hashes()
-
-    def _init_file_hashes(self):
-        for root, dirs, files in os.walk(self.monitor_dir):
-            dirs[:] = [d for d in dirs if not self._should_exclude(os.path.join(root, d))]
-            for filename in files:
-                filepath = os.path.join(root, filename)
-                if not self._should_exclude(filepath):
-                    self.file_hashes[filepath] = self._calculate_hash(filepath)
-
+    
     def _should_exclude(self, filepath):
         if not self.exclude_patterns:
             return False
+        
         rel_path = os.path.relpath(filepath, self.monitor_dir)
+        basename = os.path.basename(filepath)
+        
         for pattern in self.exclude_patterns:
-            if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(os.path.basename(filepath), pattern):
-                return True
+            if self.exclude_mode == 'path':
+                if fnmatch.fnmatch(rel_path, pattern):
+                    return True
+            elif self.exclude_mode == 'name':
+                if fnmatch.fnmatch(basename, pattern):
+                    return True
+            else:
+                if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(basename, pattern):
+                    return True
+        
         return False
-
+    
+    def _is_symlink(self, filepath):
+        return os.path.islink(filepath)
+    
     def _calculate_hash(self, filepath):
         try:
+            if self._is_symlink(filepath):
+                if not self.include_symlinks:
+                    return None
+                try:
+                    target = os.readlink(filepath)
+                    hash_obj = hashlib.new(self.hash_algorithm)
+                    hash_obj.update(target.encode('utf-8'))
+                    return hash_obj.hexdigest()
+                except OSError as e:
+                    print(f"  [警告] 无法读取符号链接 {filepath}: {e}")
+                    return None
+            
             hash_obj = hashlib.new(self.hash_algorithm)
             with open(filepath, 'rb') as f:
                 while chunk := f.read(8192):
                     hash_obj.update(chunk)
             return hash_obj.hexdigest()
-        except (PermissionError, IsADirectoryError, FileNotFoundError):
+            
+        except PermissionError as e:
+            print(f"  [错误] 权限不足无法读取文件 {filepath}: {e}")
             return None
-
+        except IsADirectoryError as e:
+            print(f"  [错误] 路径是目录而非文件 {filepath}: {e}")
+            return None
+        except FileNotFoundError as e:
+            print(f"  [错误] 文件不存在 {filepath}: {e}")
+            return None
+        except OSError as e:
+            print(f"  [错误] 操作系统错误 {filepath}: {e}")
+            return None
+        except Exception as e:
+            print(f"  [错误] 计算哈希失败 {filepath}: {type(e).__name__}: {e}")
+            return None
+    
     def _trigger_alert(self, event_type, filepath, old_hash=None, new_hash=None):
         timestamp = datetime.now().isoformat()
         alert_data = {
@@ -61,24 +104,28 @@ class FileMonitorHandler(FileSystemEventHandler):
         }
         
         print(f"[{timestamp}] {event_type.upper()}: {filepath}")
-        if old_hash or new_hash:
-            if old_hash:
-                print(f"  Old hash: {old_hash}")
-            if new_hash:
-                print(f"  New hash: {new_hash}")
+        if old_hash is not None:
+            print(f"  Old hash: {old_hash}")
+        if new_hash is not None:
+            print(f"  New hash: {new_hash}")
         
         if self.alert_script and os.path.exists(self.alert_script):
+            self._execute_alert_script_with_retry(alert_data, event_type, filepath, old_hash, new_hash, timestamp)
+    
+    def _execute_alert_script_with_retry(self, alert_data, event_type, filepath, old_hash, new_hash, timestamp):
+        env = os.environ.copy()
+        env.update({
+            "MONITOR_EVENT_TYPE": event_type,
+            "MONITOR_FILEPATH": filepath,
+            "MONITOR_OLD_HASH": old_hash or "",
+            "MONITOR_NEW_HASH": new_hash or "",
+            "MONITOR_TIMESTAMP": timestamp,
+            "MONITOR_HASH_ALGORITHM": self.hash_algorithm
+        })
+        
+        last_error = None
+        for attempt in range(self.alert_retries):
             try:
-                env = os.environ.copy()
-                env.update({
-                    "MONITOR_EVENT_TYPE": event_type,
-                    "MONITOR_FILEPATH": filepath,
-                    "MONITOR_OLD_HASH": old_hash or "",
-                    "MONITOR_NEW_HASH": new_hash or "",
-                    "MONITOR_TIMESTAMP": timestamp,
-                    "MONITOR_HASH_ALGORITHM": self.hash_algorithm
-                })
-                
                 result = subprocess.run(
                     [self.alert_script, json.dumps(alert_data)],
                     env=env,
@@ -87,78 +134,221 @@ class FileMonitorHandler(FileSystemEventHandler):
                     timeout=30
                 )
                 
-                if result.stdout:
-                    print(f"  Alert script output: {result.stdout.strip()}")
-                if result.stderr:
-                    print(f"  Alert script error: {result.stderr.strip()}")
+                if result.returncode == 0:
+                    if result.stdout:
+                        print(f"  Alert script output: {result.stdout.strip()}")
+                    if attempt > 0:
+                        print(f"  [成功] 告警脚本在第 {attempt + 1} 次尝试后成功执行")
+                    return
+                else:
+                    last_error = f"退出码 {result.returncode}"
+                    if result.stderr:
+                        last_error += f": {result.stderr.strip()}"
                     
             except subprocess.TimeoutExpired:
-                print(f"  Alert script timed out")
+                last_error = "执行超时 (30秒)"
+            except FileNotFoundError:
+                last_error = "告警脚本不存在"
+                break
             except Exception as e:
-                print(f"  Failed to execute alert script: {e}")
-
+                last_error = f"{type(e).__name__}: {e}"
+            
+            if attempt < self.alert_retries - 1:
+                wait_time = 2 ** attempt
+                print(f"  [重试 {attempt + 1}/{self.alert_retries}] 告警脚本执行失败: {last_error}")
+                print(f"    将在 {wait_time} 秒后重试...")
+                time.sleep(wait_time)
+        
+        print(f"  [失败] 告警脚本在 {self.alert_retries} 次尝试后仍然失败: {last_error}")
+    
+    def _init_file_hashes(self):
+        print(f"正在初始化文件哈希表 (监控目录: {self.monitor_dir})...")
+        
+        def walk_func(root):
+            for item in os.listdir(root):
+                filepath = os.path.join(root, item)
+                if self._should_exclude(filepath):
+                    continue
+                if os.path.isdir(filepath):
+                    if not self._is_symlink(filepath) or self.include_symlinks:
+                        walk_func(filepath)
+                elif os.path.isfile(filepath) or (self._is_symlink(filepath) and self.include_symlinks):
+                    file_hash = self._calculate_hash(filepath)
+                    if file_hash is not None:
+                        self.file_hashes[filepath] = file_hash
+        
+        walk_func(self.monitor_dir)
+        print(f"初始化完成，已扫描 {len(self.file_hashes)} 个文件")
+    
+    def start_worker(self):
+        self.running = True
+        self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self.worker_thread.start()
+        print("后台工作线程已启动")
+    
+    def stop_worker(self):
+        self.running = False
+        self.event_queue.put(None)
+        if self.worker_thread:
+            self.worker_thread.join(timeout=5)
+    
+    def _worker_loop(self):
+        while self.running:
+            try:
+                event = self.event_queue.get(timeout=1.0)
+                if event is None:
+                    break
+                self._process_event(event)
+            except queue.Empty:
+                continue
+            except Exception as e:
+                print(f"[错误] 工作线程异常: {e}")
+    
+    def _process_event(self, event):
+        event_type = event['type']
+        filepath = event.get('filepath')
+        src_path = event.get('src_path')
+        dest_path = event.get('dest_path')
+        
+        if event_type == 'created':
+            self._handle_created(filepath)
+        elif event_type == 'modified':
+            self._handle_modified(filepath)
+        elif event_type == 'deleted':
+            self._handle_deleted(filepath)
+        elif event_type == 'moved':
+            self._handle_moved(src_path, dest_path)
+    
+    def _handle_created(self, filepath):
+        with self.file_hashes_lock:
+            if filepath in self.file_hashes:
+                return
+            
+            new_hash = self._calculate_hash(filepath)
+            if new_hash is not None:
+                self.file_hashes[filepath] = new_hash
+                self._trigger_alert("created", filepath, new_hash=new_hash)
+    
+    def _handle_modified(self, filepath):
+        with self.file_hashes_lock:
+            old_hash = self.file_hashes.get(filepath)
+            new_hash = self._calculate_hash(filepath)
+            
+            if old_hash != new_hash and new_hash is not None:
+                self.file_hashes[filepath] = new_hash
+                self._trigger_alert("modified", filepath, old_hash=old_hash, new_hash=new_hash)
+    
+    def _handle_deleted(self, filepath):
+        with self.file_hashes_lock:
+            old_hash = self.file_hashes.pop(filepath, None)
+            if old_hash is not None:
+                self._trigger_alert("deleted", filepath, old_hash=old_hash)
+    
+    def _handle_moved(self, src_path, dest_path):
+        with self.file_hashes_lock:
+            old_hash = self.file_hashes.pop(src_path, None)
+            new_hash = self._calculate_hash(dest_path)
+            
+            if new_hash is not None:
+                self.file_hashes[dest_path] = new_hash
+            
+            if old_hash is not None or new_hash is not None:
+                self._trigger_alert("moved", dest_path, old_hash=old_hash, new_hash=new_hash)
+                print(f"  Source: {src_path}")
+    
     def on_created(self, event: FileSystemEvent):
         if event.is_directory:
             return
         filepath = os.path.abspath(event.src_path)
+        
+        if not self.include_symlinks and self._is_symlink(filepath):
+            return
         if self._should_exclude(filepath):
             return
         
-        new_hash = self._calculate_hash(filepath)
-        self.file_hashes[filepath] = new_hash
-        self._trigger_alert("created", filepath, new_hash=new_hash)
-
+        self.event_queue.put({
+            'type': 'created',
+            'filepath': filepath
+        })
+    
     def on_modified(self, event: FileSystemEvent):
         if event.is_directory:
             return
         filepath = os.path.abspath(event.src_path)
+        
+        if not self.include_symlinks and self._is_symlink(filepath):
+            return
         if self._should_exclude(filepath):
             return
         
-        old_hash = self.file_hashes.get(filepath)
-        new_hash = self._calculate_hash(filepath)
-        
-        if old_hash != new_hash:
-            self.file_hashes[filepath] = new_hash
-            self._trigger_alert("modified", filepath, old_hash=old_hash, new_hash=new_hash)
-
+        self.event_queue.put({
+            'type': 'modified',
+            'filepath': filepath
+        })
+    
     def on_deleted(self, event: FileSystemEvent):
         if event.is_directory:
             return
         filepath = os.path.abspath(event.src_path)
+        
+        if not self.include_symlinks and self._is_symlink(filepath):
+            return
         if self._should_exclude(filepath):
             return
         
-        old_hash = self.file_hashes.pop(filepath, None)
-        self._trigger_alert("deleted", filepath, old_hash=old_hash)
-
+        self.event_queue.put({
+            'type': 'deleted',
+            'filepath': filepath
+        })
+    
     def on_moved(self, event: FileSystemEvent):
         if event.is_directory:
             return
         src_path = os.path.abspath(event.src_path)
         dest_path = os.path.abspath(event.dest_path)
         
-        if self._should_exclude(src_path) and self._should_exclude(dest_path):
-            return
+        src_excluded = self._should_exclude(src_path)
+        dest_excluded = self._should_exclude(dest_path)
+        src_is_symlink = self._is_symlink(src_path)
+        dest_is_symlink = self._is_symlink(dest_path)
         
-        old_hash = self.file_hashes.pop(src_path, None)
-        new_hash = self._calculate_hash(dest_path)
-        self.file_hashes[dest_path] = new_hash
+        if not self.include_symlinks:
+            if src_is_symlink and dest_is_symlink:
+                return
+            if src_is_symlink and not dest_excluded:
+                pass
+            elif dest_is_symlink and not src_excluded:
+                pass
+            elif src_excluded and dest_excluded:
+                return
+        else:
+            if src_excluded and dest_excluded:
+                return
         
-        self._trigger_alert("moved", dest_path, old_hash=old_hash, new_hash=new_hash)
-        print(f"  Source: {src_path}")
+        self.event_queue.put({
+            'type': 'moved',
+            'src_path': src_path,
+            'dest_path': dest_path
+        })
 
 
 def main():
     parser = argparse.ArgumentParser(description='实时监控目录文件变更并记录哈希变化')
     parser.add_argument('--dir', '-d', required=True, help='监控目录路径')
-    parser.add_argument('--exclude', '-e', action='append', default=[], 
-                        help='排除模式（可多次使用），如：*.log、.DS_Store')
+    parser.add_argument('--exclude', '-e', action='append', default=[],
+                        help='排除模式（可多次使用），如：*.log、.DS_Store、subdir/*')
+    parser.add_argument('--exclude-mode', '-m', default='both',
+                        choices=['path', 'name', 'both'],
+                        help='排除模式匹配方式：path(仅匹配相对路径)、name(仅匹配文件名)、both(两者都匹配，默认)')
     parser.add_argument('--algorithm', '-a', default='sha256',
                         choices=['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'],
                         help='哈希算法（默认：sha256）')
     parser.add_argument('--alert-script', '-s', default=None,
                         help='告警脚本路径，将在事件发生时被调用')
+    parser.add_argument('--alert-retries', '-r', type=int, default=3,
+                        help='告警脚本失败时的重试次数（默认：3次）')
+    parser.add_argument('--include-symlinks', action='store_true',
+                        help='监控符号链接（默认：不监控，因为符号链接可能数量较多）')
     
     args = parser.parse_args()
     
@@ -170,37 +360,55 @@ def main():
         print(f"错误：路径不是目录: {monitor_dir}")
         exit(1)
     
-    print(f"=" * 60)
+    print(f"=" * 70)
     print(f"文件监控工具已启动")
-    print(f"=" * 60)
+    print(f"=" * 70)
     print(f"监控目录: {os.path.abspath(monitor_dir)}")
     print(f"排除模式: {args.exclude if args.exclude else '无'}")
+    print(f"排除模式匹配方式: {args.exclude_mode}")
     print(f"哈希算法: {args.algorithm}")
     print(f"告警脚本: {args.alert_script or '未配置'}")
-    print(f"=" * 60)
-    print(f"正在监听文件变更事件... (按 Ctrl+C 停止)")
+    print(f"告警重试次数: {args.alert_retries}")
+    print(f"监控符号链接: {'是' if args.include_symlinks else '否'}")
+    print(f"=" * 70)
     print()
     
-    event_handler = FileMonitorHandler(
+    print("步骤 1/2: 启动后台工作线程...")
+    event_handler = AsyncFileMonitorHandler(
         monitor_dir=monitor_dir,
         exclude_patterns=args.exclude,
+        exclude_mode=args.exclude_mode,
         hash_algorithm=args.algorithm,
-        alert_script=args.alert_script
+        alert_script=args.alert_script,
+        alert_retries=args.alert_retries,
+        include_symlinks=args.include_symlinks
     )
+    event_handler.start_worker()
     
+    print("步骤 2/2: 启动文件系统监听...")
     observer = Observer()
     observer.schedule(event_handler, monitor_dir, recursive=True)
     observer.start()
+    
+    print()
+    print(f"=" * 70)
+    print(f"系统就绪，正在监听文件变更事件... (按 Ctrl+C 停止)")
+    print(f"=" * 70)
+    print()
     
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
         print("\n\n正在停止监控...")
+        print("  停止文件系统监听...")
         observer.stop()
+        print("  停止后台工作线程...")
+        event_handler.stop_worker()
+        print("  等待所有任务完成...")
+        observer.join()
     
-    observer.join()
-    print("监控已停止")
+    print("\n监控已停止")
 
 
 if __name__ == "__main__":
