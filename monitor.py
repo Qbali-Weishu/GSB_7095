@@ -8,6 +8,7 @@ import json
 import fnmatch
 import threading
 import queue
+import sys
 from datetime import datetime
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler, FileSystemEvent
@@ -15,7 +16,7 @@ from watchdog.events import FileSystemEventHandler, FileSystemEvent
 
 class AsyncFileMonitorHandler(FileSystemEventHandler):
     def __init__(self, monitor_dir, exclude_patterns, exclude_mode, hash_algorithm, 
-                 alert_script, alert_retries, include_symlinks):
+                 alert_script, alert_retries, include_symlinks, log_file=None, log_interval=0):
         self.monitor_dir = os.path.abspath(monitor_dir)
         self.exclude_patterns = exclude_patterns
         self.exclude_mode = exclude_mode
@@ -23,6 +24,8 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
         self.alert_script = alert_script
         self.alert_retries = alert_retries
         self.include_symlinks = include_symlinks
+        self.log_file = log_file
+        self.log_interval = log_interval
         
         self.file_hashes = {}
         self.file_hashes_lock = threading.Lock()
@@ -31,24 +34,58 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
         self.worker_thread = None
         self.running = False
         
-        self._init_file_hashes()
+        self._last_log_time = {}
+        self._log_lock = threading.Lock()
+        
+        self._init_thread = None
+        self._init_complete = threading.Event()
+    
+    def _normalize_path(self, filepath):
+        return filepath.replace('\\', '/')
+    
+    def _log(self, message):
+        timestamp = datetime.now().isoformat()
+        full_message = f"[{timestamp}] {message}"
+        
+        if self.log_interval > 0:
+            with self._log_lock:
+                key = message.split(':')[0] if ':' in message else message
+                now = time.time()
+                if key in self._last_log_time:
+                    if now - self._last_log_time[key] < self.log_interval:
+                        return
+                self._last_log_time[key] = now
+        
+        print(full_message, flush=True)
+        
+        if self.log_file:
+            try:
+                with self._log_lock:
+                    with open(self.log_file, 'a', encoding='utf-8') as f:
+                        f.write(full_message + '\n')
+            except Exception as e:
+                print(f"[警告] 写入日志文件失败: {e}", file=sys.stderr)
     
     def _should_exclude(self, filepath):
         if not self.exclude_patterns:
             return False
         
         rel_path = os.path.relpath(filepath, self.monitor_dir)
+        rel_path_normalized = self._normalize_path(rel_path)
         basename = os.path.basename(filepath)
         
         for pattern in self.exclude_patterns:
+            pattern_normalized = self._normalize_path(pattern)
+            
             if self.exclude_mode == 'path':
-                if fnmatch.fnmatch(rel_path, pattern):
+                if fnmatch.fnmatch(rel_path_normalized, pattern_normalized):
                     return True
             elif self.exclude_mode == 'name':
                 if fnmatch.fnmatch(basename, pattern):
                     return True
             else:
-                if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(basename, pattern):
+                if fnmatch.fnmatch(rel_path_normalized, pattern_normalized) or \
+                   fnmatch.fnmatch(basename, pattern):
                     return True
         
         return False
@@ -67,7 +104,7 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
                     hash_obj.update(target.encode('utf-8'))
                     return hash_obj.hexdigest()
                 except OSError as e:
-                    print(f"  [警告] 无法读取符号链接 {filepath}: {e}")
+                    self._log(f"  [警告] 无法读取符号链接 {filepath}: {e}")
                     return None
             
             hash_obj = hashlib.new(self.hash_algorithm)
@@ -77,22 +114,22 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
             return hash_obj.hexdigest()
             
         except PermissionError as e:
-            print(f"  [错误] 权限不足无法读取文件 {filepath}: {e}")
+            self._log(f"  [错误] 权限不足无法读取文件 {filepath}: {e}")
             return None
         except IsADirectoryError as e:
-            print(f"  [错误] 路径是目录而非文件 {filepath}: {e}")
+            self._log(f"  [错误] 路径是目录而非文件 {filepath}: {e}")
             return None
         except FileNotFoundError as e:
-            print(f"  [错误] 文件不存在 {filepath}: {e}")
+            self._log(f"  [错误] 文件不存在 {filepath}: {e}")
             return None
         except OSError as e:
-            print(f"  [错误] 操作系统错误 {filepath}: {e}")
+            self._log(f"  [错误] 操作系统错误 {filepath}: {e}")
             return None
         except Exception as e:
-            print(f"  [错误] 计算哈希失败 {filepath}: {type(e).__name__}: {e}")
+            self._log(f"  [错误] 计算哈希失败 {filepath}: {type(e).__name__}: {e}")
             return None
     
-    def _trigger_alert(self, event_type, filepath, old_hash=None, new_hash=None):
+    def _trigger_alert(self, event_type, filepath, old_hash=None, new_hash=None, source_path=None):
         timestamp = datetime.now().isoformat()
         alert_data = {
             "timestamp": timestamp,
@@ -102,12 +139,19 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
             "new_hash": new_hash,
             "hash_algorithm": self.hash_algorithm
         }
+        if source_path:
+            alert_data["source_path"] = source_path
         
-        print(f"[{timestamp}] {event_type.upper()}: {filepath}")
+        event_display = event_type.upper()
+        if source_path:
+            self._log(f"{event_display}: {filepath} (source: {source_path})")
+        else:
+            self._log(f"{event_display}: {filepath}")
+        
         if old_hash is not None:
-            print(f"  Old hash: {old_hash}")
+            self._log(f"  Old hash: {old_hash}")
         if new_hash is not None:
-            print(f"  New hash: {new_hash}")
+            self._log(f"  New hash: {new_hash}")
         
         if self.alert_script and os.path.exists(self.alert_script):
             self._execute_alert_script_with_retry(alert_data, event_type, filepath, old_hash, new_hash, timestamp)
@@ -136,9 +180,9 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
                 
                 if result.returncode == 0:
                     if result.stdout:
-                        print(f"  Alert script output: {result.stdout.strip()}")
+                        self._log(f"  Alert script output: {result.stdout.strip()}")
                     if attempt > 0:
-                        print(f"  [成功] 告警脚本在第 {attempt + 1} 次尝试后成功执行")
+                        self._log(f"  [成功] 告警脚本在第 {attempt + 1} 次尝试后成功执行")
                     return
                 else:
                     last_error = f"退出码 {result.returncode}"
@@ -155,36 +199,67 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
             
             if attempt < self.alert_retries - 1:
                 wait_time = 2 ** attempt
-                print(f"  [重试 {attempt + 1}/{self.alert_retries}] 告警脚本执行失败: {last_error}")
-                print(f"    将在 {wait_time} 秒后重试...")
+                self._log(f"  [重试 {attempt + 1}/{self.alert_retries}] 告警脚本执行失败: {last_error}")
+                self._log(f"    将在 {wait_time} 秒后重试...")
                 time.sleep(wait_time)
         
-        print(f"  [失败] 告警脚本在 {self.alert_retries} 次尝试后仍然失败: {last_error}")
+        self._log(f"  [失败] 告警脚本在 {self.alert_retries} 次尝试后仍然失败: {last_error}")
     
-    def _init_file_hashes(self):
-        print(f"正在初始化文件哈希表 (监控目录: {self.monitor_dir})...")
+    def _init_file_hashes_background(self):
+        self._log(f"正在初始化文件哈希表 (监控目录: {self.monitor_dir})...")
+        
+        scanned_files = set()
         
         def walk_func(root):
-            for item in os.listdir(root):
+            try:
+                items = os.listdir(root)
+            except (PermissionError, OSError):
+                return
+            
+            for item in items:
                 filepath = os.path.join(root, item)
-                if self._should_exclude(filepath):
+                filepath_abs = os.path.abspath(filepath)
+                
+                if filepath_abs in scanned_files:
                     continue
-                if os.path.isdir(filepath):
-                    if not self._is_symlink(filepath) or self.include_symlinks:
-                        walk_func(filepath)
-                elif os.path.isfile(filepath) or (self._is_symlink(filepath) and self.include_symlinks):
-                    file_hash = self._calculate_hash(filepath)
+                
+                if self._should_exclude(filepath_abs):
+                    continue
+                
+                is_symlink = self._is_symlink(filepath_abs)
+                
+                if is_symlink and not self.include_symlinks:
+                    continue
+                
+                if os.path.isdir(filepath_abs):
+                    if is_symlink and not self.include_symlinks:
+                        continue
+                    scanned_files.add(filepath_abs)
+                    walk_func(filepath_abs)
+                elif os.path.isfile(filepath_abs) or (is_symlink and self.include_symlinks):
+                    scanned_files.add(filepath_abs)
+                    file_hash = self._calculate_hash(filepath_abs)
                     if file_hash is not None:
-                        self.file_hashes[filepath] = file_hash
+                        with self.file_hashes_lock:
+                            self.file_hashes[filepath_abs] = file_hash
         
         walk_func(self.monitor_dir)
-        print(f"初始化完成，已扫描 {len(self.file_hashes)} 个文件")
+        
+        with self.file_hashes_lock:
+            count = len(self.file_hashes)
+        
+        self._log(f"初始化完成，已扫描 {count} 个文件")
+        self._init_complete.set()
+    
+    def start_init_background(self):
+        self._init_thread = threading.Thread(target=self._init_file_hashes_background, daemon=True)
+        self._init_thread.start()
     
     def start_worker(self):
         self.running = True
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
-        print("后台工作线程已启动")
+        self._log("后台工作线程已启动")
     
     def stop_worker(self):
         self.running = False
@@ -202,7 +277,7 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
             except queue.Empty:
                 continue
             except Exception as e:
-                print(f"[错误] 工作线程异常: {e}")
+                self._log(f"[错误] 工作线程异常: {e}")
     
     def _process_event(self, event):
         event_type = event['type']
@@ -249,12 +324,14 @@ class AsyncFileMonitorHandler(FileSystemEventHandler):
             old_hash = self.file_hashes.pop(src_path, None)
             new_hash = self._calculate_hash(dest_path)
             
-            if new_hash is not None:
-                self.file_hashes[dest_path] = new_hash
-            
-            if old_hash is not None or new_hash is not None:
-                self._trigger_alert("moved", dest_path, old_hash=old_hash, new_hash=new_hash)
-                print(f"  Source: {src_path}")
+            if old_hash is not None:
+                if new_hash is not None:
+                    self.file_hashes[dest_path] = new_hash
+                self._trigger_alert("moved", dest_path, old_hash=old_hash, new_hash=new_hash, source_path=src_path)
+            else:
+                if new_hash is not None:
+                    self.file_hashes[dest_path] = new_hash
+                    self._trigger_alert("created", dest_path, new_hash=new_hash)
     
     def on_created(self, event: FileSystemEvent):
         if event.is_directory:
@@ -349,6 +426,10 @@ def main():
                         help='告警脚本失败时的重试次数（默认：3次）')
     parser.add_argument('--include-symlinks', action='store_true',
                         help='监控符号链接（默认：不监控，因为符号链接可能数量较多）')
+    parser.add_argument('--log-file', '-l', default=None,
+                        help='日志输出文件路径（同时输出到控制台和文件）')
+    parser.add_argument('--log-interval', type=float, default=0,
+                        help='相同类型日志的最小输出间隔（秒），0表示不限制（默认）')
     
     args = parser.parse_args()
     
@@ -360,9 +441,9 @@ def main():
         print(f"错误：路径不是目录: {monitor_dir}")
         exit(1)
     
-    print(f"=" * 70)
-    print(f"文件监控工具已启动")
-    print(f"=" * 70)
+    print("=" * 70)
+    print("文件监控工具已启动")
+    print("=" * 70)
     print(f"监控目录: {os.path.abspath(monitor_dir)}")
     print(f"排除模式: {args.exclude if args.exclude else '无'}")
     print(f"排除模式匹配方式: {args.exclude_mode}")
@@ -370,10 +451,12 @@ def main():
     print(f"告警脚本: {args.alert_script or '未配置'}")
     print(f"告警重试次数: {args.alert_retries}")
     print(f"监控符号链接: {'是' if args.include_symlinks else '否'}")
-    print(f"=" * 70)
+    print(f"日志文件: {args.log_file or '仅控制台'}")
+    print(f"日志间隔: {args.log_interval}秒" if args.log_interval > 0 else "日志间隔: 无限制")
+    print("=" * 70)
     print()
     
-    print("步骤 1/2: 启动后台工作线程...")
+    print("步骤 1/3: 启动后台工作线程...")
     event_handler = AsyncFileMonitorHandler(
         monitor_dir=monitor_dir,
         exclude_patterns=args.exclude,
@@ -381,19 +464,25 @@ def main():
         hash_algorithm=args.algorithm,
         alert_script=args.alert_script,
         alert_retries=args.alert_retries,
-        include_symlinks=args.include_symlinks
+        include_symlinks=args.include_symlinks,
+        log_file=args.log_file,
+        log_interval=args.log_interval
     )
     event_handler.start_worker()
     
-    print("步骤 2/2: 启动文件系统监听...")
+    print("步骤 2/3: 启动文件系统监听...")
     observer = Observer()
     observer.schedule(event_handler, monitor_dir, recursive=True)
     observer.start()
+    print("文件系统监听已启动")
+    
+    print("步骤 3/3: 后台初始化文件哈希表...")
+    event_handler.start_init_background()
     
     print()
-    print(f"=" * 70)
-    print(f"系统就绪，正在监听文件变更事件... (按 Ctrl+C 停止)")
-    print(f"=" * 70)
+    print("=" * 70)
+    print("系统就绪，正在监听文件变更事件... (按 Ctrl+C 停止)")
+    print("=" * 70)
     print()
     
     try:

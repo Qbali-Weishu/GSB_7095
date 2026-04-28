@@ -1,0 +1,76 @@
+[2026-04-28T15:43:56.353240] 后台工作线程已启动
+[2026-04-28T15:43:56.355015] 正在初始化文件哈希表 (监控目录: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir)...
+[2026-04-28T15:43:56.355358] 初始化完成，已扫描 1 个文件
+[2026-04-28T15:43:59.263521] CREATED: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt
+[2026-04-28T15:43:59.264124]   New hash: 17f8d7c354718469b58095c5286e58752e6417bbe8490be4b6a51bbf2131ff9e
+[2026-04-28T15:43:59.270981]   Alert script output: ==============================================
+[ALERT SCRIPT TRIGGERED]
+==============================================
+Event Type: created
+File Path: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt
+Timestamp: 2026-04-28T15:43:59.263294
+Hash Algorithm: sha256
+Old Hash: 
+New Hash: 17f8d7c354718469b58095c5286e58752e6417bbe8490be4b6a51bbf2131ff9e
+
+JSON Data: {"timestamp": "2026-04-28T15:43:59.263294", "event_type": "created", "filepath": "/Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt", "old_hash": null, "new_hash": "17f8d7c354718469b58095c5286e58752e6417bbe8490be4b6a51bbf2131ff9e", "hash_algorithm": "sha256"}
+==============================================
+[2026-04-28T15:43:59.966823] MODIFIED: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt
+[2026-04-28T15:43:59.966967]   Old hash: 17f8d7c354718469b58095c5286e58752e6417bbe8490be4b6a51bbf2131ff9e
+[2026-04-28T15:43:59.967012]   New hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+[2026-04-28T15:43:59.970504]   Alert script output: ==============================================
+[ALERT SCRIPT TRIGGERED]
+==============================================
+Event Type: modified
+File Path: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt
+Timestamp: 2026-04-28T15:43:59.966807
+Hash Algorithm: sha256
+Old Hash: 17f8d7c354718469b58095c5286e58752e6417bbe8490be4b6a51bbf2131ff9e
+New Hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+
+JSON Data: {"timestamp": "2026-04-28T15:43:59.966807", "event_type": "modified", "filepath": "/Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt", "old_hash": "17f8d7c354718469b58095c5286e58752e6417bbe8490be4b6a51bbf2131ff9e", "new_hash": "fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83", "hash_algorithm": "sha256"}
+==============================================
+[2026-04-28T15:44:02.675845]   [错误] 文件不存在 /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt: [Errno 2] No such file or directory: '/Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt'
+[2026-04-28T15:44:02.676155] MOVED: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1_renamed.txt (source: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt)
+[2026-04-28T15:44:02.676544]   Old hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+[2026-04-28T15:44:02.677094]   New hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+[2026-04-28T15:44:02.682011]   Alert script output: ==============================================
+[ALERT SCRIPT TRIGGERED]
+==============================================
+Event Type: moved
+File Path: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1_renamed.txt
+Timestamp: 2026-04-28T15:44:02.676151
+Hash Algorithm: sha256
+Old Hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+New Hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+
+JSON Data: {"timestamp": "2026-04-28T15:44:02.676151", "event_type": "moved", "filepath": "/Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1_renamed.txt", "old_hash": "fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83", "new_hash": "fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83", "hash_algorithm": "sha256", "source_path": "/Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1.txt"}
+==============================================
+[2026-04-28T15:44:03.396220] DELETED: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1_renamed.txt
+[2026-04-28T15:44:03.396486]   Old hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+[2026-04-28T15:44:03.400368]   Alert script output: ==============================================
+[ALERT SCRIPT TRIGGERED]
+==============================================
+Event Type: deleted
+File Path: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1_renamed.txt
+Timestamp: 2026-04-28T15:44:03.396203
+Hash Algorithm: sha256
+Old Hash: fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83
+New Hash: 
+
+JSON Data: {"timestamp": "2026-04-28T15:44:03.396203", "event_type": "deleted", "filepath": "/Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/file1_renamed.txt", "old_hash": "fb668f515b17cd460a0db8868816769b6895aaf1ab7d9dbd81cd410942fe9d83", "new_hash": null, "hash_algorithm": "sha256"}
+==============================================
+[2026-04-28T15:44:04.108444] CREATED: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/subdir/file_in_subdir.txt
+[2026-04-28T15:44:04.108597]   New hash: eae5bf2ff5afbd7d736624f4d5fa1de697d5d7083557ca52b52a949439b9e6bd
+[2026-04-28T15:44:04.119810]   Alert script output: ==============================================
+[ALERT SCRIPT TRIGGERED]
+==============================================
+Event Type: created
+File Path: /Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/subdir/file_in_subdir.txt
+Timestamp: 2026-04-28T15:44:04.108431
+Hash Algorithm: sha256
+Old Hash: 
+New Hash: eae5bf2ff5afbd7d736624f4d5fa1de697d5d7083557ca52b52a949439b9e6bd
+
+JSON Data: {"timestamp": "2026-04-28T15:44:04.108431", "event_type": "created", "filepath": "/Volumes/Data/PROJECT/GSB/26_4_28/7095/auto_test_dir/subdir/file_in_subdir.txt", "old_hash": null, "new_hash": "eae5bf2ff5afbd7d736624f4d5fa1de697d5d7083557ca52b52a949439b9e6bd", "hash_algorithm": "sha256"}
+==============================================
